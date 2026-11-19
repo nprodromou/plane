@@ -10,7 +10,7 @@ import re
 # Django imports
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import HttpResponseRedirect
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import (
     Case,
     CharField,
@@ -90,6 +90,7 @@ from plane.utils.order_queryset import (
 )
 from plane.bgtasks.storage_metadata_task import get_asset_object_metadata
 from .base import BaseAPIView
+from plane.utils.external_id import lock_external_id
 from plane.utils.host import base_host
 from plane.utils.serializers import writable_data
 from plane.utils.issue_relation_mapper import get_actual_relation
@@ -549,31 +550,32 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
         )
 
         if serializer.is_valid():
-            if (
-                request.data.get("external_id")
-                and request.data.get("external_source")
-                and Issue.objects.filter(
-                    project_id=project_id,
-                    workspace__slug=slug,
-                    external_source=request.data.get("external_source"),
-                    external_id=request.data.get("external_id"),
-                ).exists()
-            ):
-                issue = Issue.objects.filter(
-                    workspace__slug=slug,
-                    project_id=project_id,
-                    external_id=request.data.get("external_id"),
-                    external_source=request.data.get("external_source"),
-                ).first()
-                return Response(
-                    {
-                        "error": "Issue with the same external id and external source already exists",
-                        "id": str(issue.id),
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
+            # The validated values, not request.data: the serializer strips
+            # surrounding whitespace, and the lock and lookup must use the pair
+            # that is actually saved
+            external_id = serializer.validated_data.get("external_id")
+            external_source = serializer.validated_data.get("external_source")
+            with transaction.atomic():
+                if external_id and external_source:
+                    # Held until commit, so a concurrent create under the same
+                    # pair waits here and then finds this row
+                    lock_external_id(Issue, project_id, external_source, external_id)
+                    issue = Issue.objects.filter(
+                        workspace__slug=slug,
+                        project_id=project_id,
+                        external_id=external_id,
+                        external_source=external_source,
+                    ).first()
+                    if issue is not None:
+                        return Response(
+                            {
+                                "error": "Issue with the same external id and external source already exists",
+                                "id": str(issue.id),
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
 
-            serializer.save()
+                serializer.save()
 
             # Track the issue
             issue_activity.delay(
@@ -1558,60 +1560,62 @@ class IssueCommentListCreateAPIEndpoint(BaseAPIView):
         if guest_cannot_view_issue(request.user.id, issue, slug):
             raise Issue.DoesNotExist()
 
-        # Validation check if the issue already exists
-        if (
-            request.data.get("external_id")
-            and request.data.get("external_source")
-            and IssueComment.objects.filter(
-                project_id=project_id,
-                workspace__slug=slug,
-                external_source=request.data.get("external_source"),
-                external_id=request.data.get("external_id"),
-            ).exists()
-        ):
-            issue_comment = IssueComment.objects.filter(
-                workspace__slug=slug,
-                project_id=project_id,
-                external_id=request.data.get("external_id"),
-                external_source=request.data.get("external_source"),
-            ).first()
-            return Response(
-                {
-                    "error": "Work item comment with the same external id and external source already exists",
-                    "id": str(issue_comment.id),
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
-
         serializer = IssueCommentCreateSerializer(data=request.data)
-        if serializer.is_valid():
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        # The validated values, not request.data: the serializer strips
+        # surrounding whitespace, and the lock and lookup must use the pair
+        # that is actually saved
+        external_id = serializer.validated_data.get("external_id")
+        external_source = serializer.validated_data.get("external_source")
+        with transaction.atomic():
+            if external_id and external_source:
+                # Held until commit, so a concurrent create under the same
+                # pair waits here and then finds this row
+                lock_external_id(IssueComment, project_id, external_source, external_id)
+                issue_comment = IssueComment.objects.filter(
+                    workspace__slug=slug,
+                    project_id=project_id,
+                    external_id=external_id,
+                    external_source=external_source,
+                ).first()
+                if issue_comment is not None:
+                    return Response(
+                        {
+                            "error": "Work item comment with the same external id and external source already exists",
+                            "id": str(issue_comment.id),
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
             serializer.save(project_id=project_id, issue_id=issue_id, actor=request.user)
-            issue_comment = IssueComment.objects.get(pk=serializer.instance.id)
 
-            issue_activity.delay(
-                type="comment.activity.created",
-                requested_data=json.dumps(serializer.data, cls=DjangoJSONEncoder),
-                actor_id=str(issue_comment.created_by_id),
-                issue_id=str(self.kwargs.get("issue_id")),
-                project_id=str(self.kwargs.get("project_id")),
-                current_instance=None,
-                epoch=int(timezone.now().timestamp()),
-            )
+        issue_comment = IssueComment.objects.get(pk=serializer.instance.id)
 
-            # Send the model activity
-            model_activity.delay(
-                model_name="issue_comment",
-                model_id=str(serializer.instance.id),
-                requested_data=request.data,
-                current_instance=None,
-                actor_id=request.user.id,
-                slug=slug,
-                origin=base_host(request=request, is_app=True),
-            )
+        issue_activity.delay(
+            type="comment.activity.created",
+            requested_data=json.dumps(serializer.data, cls=DjangoJSONEncoder),
+            actor_id=str(issue_comment.created_by_id),
+            issue_id=str(self.kwargs.get("issue_id")),
+            project_id=str(self.kwargs.get("project_id")),
+            current_instance=None,
+            epoch=int(timezone.now().timestamp()),
+        )
 
-            serializer = IssueCommentSerializer(issue_comment)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Send the model activity
+        model_activity.delay(
+            model_name="issue_comment",
+            model_id=str(serializer.instance.id),
+            requested_data=request.data,
+            current_instance=None,
+            actor_id=request.user.id,
+            slug=slug,
+            origin=base_host(request=request, is_app=True),
+        )
+
+        serializer = IssueCommentSerializer(issue_comment)
+        return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
 class IssueCommentDetailAPIEndpoint(BaseAPIView):
